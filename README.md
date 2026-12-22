@@ -66,8 +66,9 @@ normative, and each definition is enforced by `heal-yield verify`. The one-line 
 | 10 | Assertion-weakening guard | candidates rejected for deleting a test, weakening an assertion to a tautology, adding `skip`/`xfail`, or replacing attributes of the package under test — **reported even when zero** |
 
 A candidate **passes** only by passing **5 of 5 consecutive executions** with no code change.
-The gate is applied once, to the survivor pool, at the end, with one process per test file — so a candidate can pass at round
-0, enter the pool, and still fail the terminal gate. It is then **not** a first-pass success.
+The gate is applied once, to the survivor pool, at the end, with one process per test file —
+so a candidate can pass at round 0, enter the pool, and still fail the terminal gate. It is
+then **not** a first-pass success.
 
 ## Results
 
