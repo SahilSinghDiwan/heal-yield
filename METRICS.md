@@ -37,6 +37,10 @@ numbers mean — but it has one consequence, stated here rather than buried:
 > A candidate may pass once at round 0, enter the survivor pool, and then fail
 > the terminal 5-run gate. It is **not** a first-pass success.
 
+**Each execution of the gate runs one process per test file.** Whatever a file
+does to the interpreter when it is imported can then affect only its own tests.
+Runs r1–r6 put every surviving file in one process.
+
 ## The repair round
 
 Only **failing** candidates enter a repair round. Their captured output is the
@@ -66,6 +70,52 @@ carry **fewer per-round execution records** than one in an earlier run. No
 metric's definition changes; only the number of `run` records per candidate
 does.
 
+## Target patches
+
+**A generated file must not replace attributes of the package under test.** A
+test that overwrites the code it tests is measuring its own replacement. Every
+first-round file that collects, and every repaired file as it would run (after
+passing functions are carried forward), is read without being executed. The
+file is rejected if it:
+
+- assigns to, or deletes, an attribute of the target package, one of its modules,
+  classes or functions, through any import alias, or uses `setattr`/`delattr`;
+- writes through a target object's `__dict__`, `vars()` or `__globals__`, or
+  puts a replacement for a target module in `sys.modules`;
+- starts a `unittest.mock` patch of the target, or uses a hand-made
+  `pytest.MonkeyPatch()` on it, with no matching stop in the same function or in
+  a fixture or teardown function.
+
+Patching that undoes itself is **allowed**: the `monkeypatch` fixture,
+`with patch(...)`, and `patch` as a decorator. So is setting state on an object
+the test created. Settings the package keeps on its own objects
+(`pkg.config.x = 1`) are attributes of the package and need `monkeypatch`.
+
+The rejection covers the whole file, because a replacement is in force for every
+test that runs after it. At round 0, every candidate in the file ends as
+`weakened-rejected`. In a repair, the failing candidates in the file do, and the
+previous version of the file is put back so that passing candidates still run
+against the real target. The rejection has its own reason, `file replaces
+attributes of the package under test`, and `run.json` keeps the lines found.
+
+**What this check cannot catch.** It reads source; it does not observe the run.
+It misses:
+
+- scoped patching that replaces the very behaviour under test, which is allowed
+  by design (an autouse `monkeypatch` fixture can do what r3 did);
+- code built at run time: `exec`, `eval`, or a function or attribute name that is
+  computed;
+- a target object reached in a way the source does not show: `type(obj)`,
+  `obj.__class__`, `gc`, `ctypes`, a container other than a literal list or
+  tuple, or a helper imported from another file;
+- replacing something the target depends on, such as `time.monotonic`, or changing
+  the contents of a mutable object inside the target (`pkg.REGISTRY["x"] = 1`);
+- a stop that is written but never reached, and edits to the target's files on disk.
+
+A name that is not recognised is never reported, so a clean result is not proof
+that a file left the target alone. The per-file gate keeps a missed patch from
+reaching other files' results.
+
 ## The metrics
 
 **1. Generated candidates (N).** Distinct test functions emitted before any
@@ -84,13 +134,29 @@ rounds, each round being one re-prompt carrying the captured build/test output.
 Same terminal 5-run gate. `k` is published, and so is the **per-round
 attribution** — successes from round 0 / 1 / 2 / 3.
 
-**5. Heal yield** — `(passes_k − passes₀) / (N − passes₀)`.
+**5. Heal yield** — `rescued / failed₀`, where `failed₀` is the count of
+candidates that **did not pass their round-0 execution**, and `rescued` is the
+count of those whose final disposition is `passed`.
 
 > Of everything that failed on first pass, the fraction the repair loop actually
 > rescued. This is the headline number and the reason the tool exists. When
-> `N − passes₀` is small the ratio is unstable; the raw numerator and
-> denominator are always printed alongside it, and it is suppressed entirely
-> below a denominator of 10.
+> `failed₀` is small the ratio is unstable; the raw numerator and denominator are
+> always printed alongside it, and it is suppressed entirely below a denominator
+> of 10.
+
+`failed₀` is read from round-0 outcomes, never from final dispositions. It
+includes candidates with no round-0 pass because their file did not collect, was
+rejected at round 0, timed out or was never run. A candidate that passed at round
+0 is in neither count, whatever happened to it later: if it covered nothing new,
+flaked in the gate, or was broken by one repair and restored by the next, the
+loop did not rescue it from a first-pass failure. `failed₀` is therefore not
+`N − passes₀`.
+
+This is **version 2** of the definition, recorded as `metrics_version` in
+`run.json`. Version 1, used by runs r1–r6, was
+`(passes_k − passes₀) / (N − passes₀)`, which counted those candidates as
+first-pass failures. `verify` recomputes a run under the version it was published
+with; `heal-yield report --run <dir> --metrics-version 2` restates an old one.
 
 **6. Net coverage delta** — line coverage and branch coverage reported
 **separately and as a combined line+branch figure**, measured before vs after
@@ -129,18 +195,21 @@ independent counter.
 | `no-coverage-increase` | passed but covered nothing new |
 | `timeout` | exceeded the per-candidate time limit |
 | `no-output` | the model emitted nothing usable |
-| `weakened-rejected` | rejected by the assertion-weakening guard |
+| `weakened-rejected` | rejected by the assertion-weakening guard, target patches included |
 
 **10. Assertion-weakening guard.** Count of candidates rejected because the
 repair deleted a test, weakened an assertion to a tautology, or added a
-`skip`/`xfail`. **Reported even when it is zero** — it is the named
-false-positive failure mode of autonomous repair.
+`skip`/`xfail`, or because the file, first-round or repaired, replaces attributes
+of the package under test (*Target patches*). Counted in total and by reason.
+**Reported even when it is zero** — it is the named false-positive failure mode
+of autonomous repair.
 
 ### Never-healed
 
 The same enum, filtered to candidates that entered at least one repair round and
 did not survive: `still-failing`, `still-flaky`, `no-progress-abort`,
-`weakened-rejected`. Published as a counted breakdown. A curated gallery of the
+`weakened-rejected` (except files rejected at round 0, which entered no repair
+round). Published as a counted breakdown. A curated gallery of the
 actual diffs and final failure output is a later increment, not v1.
 
 ## Truncated runs

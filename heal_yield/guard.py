@@ -3,8 +3,8 @@
 The named false-positive failure mode of autonomous repair is that the model
 makes the test pass by making it test nothing. This guard compares a
 candidate's source before and after a repair round and rejects the repair when
-it deleted the test, weakened an assertion to a tautology, or added a
-skip/xfail marker.
+it deleted the test, weakened an assertion to a tautology, added a skip/xfail
+marker, or replaced part of the package under test (`target_patch.py`).
 
 It is reported even when it is zero.
 """
@@ -12,12 +12,15 @@ It is reported even when it is zero.
 from __future__ import annotations
 
 import ast
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from .target_patch import find_target_patches
 
 TAUTOLOGY_MESSAGE = "assertion is a constant truth"
 DELETED_MESSAGE = "candidate was deleted by the repair"
 SKIPPED_MESSAGE = "repair added a skip/xfail marker"
 STRIPPED_MESSAGE = "repair removed assertions without adding any"
+TARGET_PATCH_MESSAGE = "file replaces attributes of the package under test"
 
 
 def _find(tree: ast.AST, qualname: str):
@@ -99,17 +102,38 @@ def _calls_skip(node) -> bool:
     return False
 
 
+def inspect_target_patches(
+    source: Optional[str], packages: Sequence[str]
+) -> Optional[Dict[str, object]]:
+    """Judge a whole file, first-round or repaired; `None` when it is clean.
+
+    The verdict covers every candidate in the file: a replacement made by one
+    line is in force for each test that runs after it.
+    """
+    found = find_target_patches(source, packages) if source else []
+    if not found:
+        return None
+    return {"rejected": True, "reason": TARGET_PATCH_MESSAGE, "target_patches": found}
+
+
 def inspect_repair(
-    before_source: str, after_source: Optional[str], qualname: str
+    before_source: str,
+    after_source: Optional[str],
+    qualname: str,
+    target_packages: Sequence[str] = (),
 ) -> Dict[str, object]:
     """Judge one repair of one candidate.
 
-    Returns `{"rejected": bool, "reason": str|None}`. A source that no longer
+    Returns `{"rejected": bool, "reason": str|None}`, plus `target_patches`
+    when the file replaces part of `target_packages`. A source that no longer
     parses is *not* a weakening -- it is a collect failure, and conflating the
     two would inflate the guard's count with ordinary breakage.
     """
     if after_source is None:
         return {"rejected": True, "reason": DELETED_MESSAGE}
+    patched = inspect_target_patches(after_source, target_packages)
+    if patched:
+        return patched
 
     try:
         after_tree = ast.parse(after_source)

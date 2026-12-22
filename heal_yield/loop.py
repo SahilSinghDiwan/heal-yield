@@ -120,6 +120,11 @@ class LoopConfig(object):
         self.repetition = repetition
         self.per_candidate_coverage = per_candidate_coverage
 
+    @property
+    def target_packages(self) -> List[str]:
+        """Top-level import names of the modules under test."""
+        return sorted({m.split(".")[0] for m in self.modules})
+
     def to_dict(self) -> Dict:
         return {
             "package": self.package,
@@ -134,6 +139,7 @@ class LoopConfig(object):
             "temperature": self.temperature,
             "repetition": self.repetition,
             "flake_gate_executions": FLAKE_GATE_EXECUTIONS,
+            "flake_gate_isolation": "per-file",
             "generated_dir": GENERATED_DIR,
             "per_candidate_coverage": self.per_candidate_coverage,
         }
@@ -284,6 +290,8 @@ def run_loop(config: LoopConfig, store: RunStore, sha: str, manifest_version: st
                         )
                         if not collected:
                             s.disposition = "collect-error"
+                if collected:
+                    _reject_patched_first_round(config, store, module, rel, states)
 
         # ---------------- rounds 0..k: run and repair ----------------
         for round_index in range(0, config.k + 1):
@@ -355,23 +363,28 @@ def run_loop(config: LoopConfig, store: RunStore, sha: str, manifest_version: st
     # ---------------- terminal flake gate ----------------
     survivors = [s for s in states if s.disposition is None and s.healed_at_round is not None]
     if survivors:
-        node_ids = [s.c.nodeid for s in survivors]
-        per_exec: List[Dict[str, str]] = []
-        for i in range(1, FLAKE_GATE_EXECUTIONS + 1):
-            prefix = store.gate_prefix(i)
-            res = run_pytest(
-                cwd=config.repo_dir,
-                display_root=store.root,
-                targets=node_ids,
-                artifact_prefix=prefix,
-                timeout_s=config.per_candidate_timeout_s * max(len(node_ids), 1),
-            )
-            per_exec.append(res.outcomes)
+        # One process per test file: a file with an import-time side effect can
+        # then change only its own results, never another file's.
+        by_file: Dict[str, List[str]] = {}
         for s in survivors:
-            outcomes = [_outcome_for(e, s.c) for e in per_exec]
+            by_file.setdefault(s.c.file, []).append(s.c.nodeid)
+        per_exec: Dict[str, List[Dict[str, str]]] = {rel: [] for rel in by_file}
+        for i in range(1, FLAKE_GATE_EXECUTIONS + 1):
+            for rel, node_ids in sorted(by_file.items()):
+                res = run_pytest(
+                    cwd=config.repo_dir,
+                    display_root=store.root,
+                    targets=node_ids,
+                    artifact_prefix=store.gate_prefix(i, rel),
+                    timeout_s=config.per_candidate_timeout_s * len(node_ids),
+                )
+                per_exec[rel].append(res.outcomes)
+        for s in survivors:
+            outcomes = [_outcome_for(e, s.c) for e in per_exec[s.c.file]]
             s.rounds.append(
                 {"phase": "flake-gate", "outcomes": outcomes,
-                 "artifact": os.path.relpath(store.gate_prefix(1) + ".txt", store.root)}
+                 "artifact": os.path.relpath(
+                     store.gate_prefix(1, s.c.file) + ".txt", store.root)}
             )
             if all(o == "passed" for o in outcomes) and len(outcomes) == FLAKE_GATE_EXECUTIONS:
                 s.disposition = "passed"
@@ -408,6 +421,7 @@ def run_loop(config: LoopConfig, store: RunStore, sha: str, manifest_version: st
     n = len(states)
     run = {
         "schema": "heal-yield/run/1",
+        "metrics_version": metrics.CURRENT_VERSION,
         "created_utc": datetime.datetime.utcnow().isoformat() + "Z",
         "status": status,
         "truncation_reason": truncation_reason,
@@ -520,6 +534,25 @@ def _install(out_dir: str, gen_root: str, module: str) -> List[str]:
     return installed
 
 
+def _reject_patched_first_round(config, store, module, rel, states) -> None:
+    """Hold a first-round file to the same rule as a repaired one.
+
+    Otherwise a file that replaces the target at round 0 would count as a
+    first-pass success, and its functions would be carried forward from there.
+    """
+    path = os.path.join(store.generated_dir(module, 0), os.path.basename(rel))
+    with open(path) as fh:
+        verdict = guard.inspect_target_patches(fh.read(), config.target_packages)
+    if not verdict:
+        return
+    for s in states:
+        if s.c.file == rel and s.disposition is None:
+            s.rounds.append({"round": 0, "phase": "generate", "guard": verdict,
+                             "artifact": os.path.relpath(path, store.root)})
+            s.disposition = "weakened-rejected"
+            s.guard_reason = verdict["reason"]
+
+
 def _repair(config, store, generator, ledger, active, round_index, passing=()) -> None:
     """One repair round: re-prompt per module carrying the captured output.
 
@@ -596,10 +629,22 @@ def _repair(config, store, generator, ledger, active, round_index, passing=()) -
                         fh.write(merged)
                     after_sources[rel] = merged
 
+        # Judged on what would run, after passing functions were restored. A
+        # file that replaces the target is never left installed: the previous
+        # version goes back, so passing candidates run against the real target.
+        for rel, text in after_sources.items():
+            if guard.inspect_target_patches(text, config.target_packages):
+                full = os.path.join(config.repo_dir, rel)
+                if rel in before_sources:
+                    with open(full, "w") as fh:
+                        fh.write(before_sources[rel])
+                else:
+                    os.remove(full)
+
         for s in group:
             after = after_sources.get(s.c.file)
             before = before_sources.get(s.c.file, "")
-            verdict = guard.inspect_repair(before, after, s.c.qualname)
+            verdict = guard.inspect_repair(before, after, s.c.qualname, config.target_packages)
             s.rounds.append(
                 {"round": round_index, "phase": "repair", "guard": verdict,
                  "artifact": os.path.relpath(

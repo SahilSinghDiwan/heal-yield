@@ -30,7 +30,7 @@ heal-yield-runs/
 ```
 
 `index.json` is the only file in the repository that is ever rewritten in place, and it is
-rewritten only by appending an object. A run's own directory is never touched after its
+rewritten only by appending an object, setting `superseded_by`, or adding a defect note. A run's own directory is never touched after its
 commit.
 
 ## A run directory
@@ -50,7 +50,7 @@ runs/<YYYY-MM-DD>-<repo>-<sha7>/
     model/<module>/round-<n>/{usage.json,generator.txt,...}
     pytest/<module>/collect-round-<n>.{txt,jsonl}
     pytest/<module>/round-<n>.{txt,jsonl}
-    pytest/gate/exec-<1..5>.{txt,jsonl}
+    pytest/gate/exec-<1..5>-<test file>.{txt,jsonl}   (r1–r6: exec-<1..5>, all files together)
     coverage/{baseline,final}.{xml,json}
 ```
 

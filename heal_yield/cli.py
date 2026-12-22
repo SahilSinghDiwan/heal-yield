@@ -213,7 +213,12 @@ def cmd_verify(args) -> int:
 def cmd_report(args) -> int:
     store = RunStore(args.run)
     run = store.read_json("run.json")
-    text = report_mod.render(run, metrics_mod.compute(run), runs_sha=args.runs_sha)
+    text = report_mod.render(run, metrics_mod.compute(run, args.metrics_version),
+                             runs_sha=args.runs_sha)
+    if args.write and args.metrics_version not in (None, run.get("metrics_version", 1)):
+        sys.stderr.write("refusing to overwrite report.md under definitions the run was "
+                         "not published with; omit --write to print it\n")
+        return 2
     if args.write:
         store.write_text("report.md", text)
         print("wrote %s" % store.path("report.md"))
@@ -283,6 +288,10 @@ def build_parser() -> argparse.ArgumentParser:
     rep = sub.add_parser("report", help="re-render report.md from run.json")
     rep.add_argument("--run", required=True)
     rep.add_argument("--runs-sha", default=None)
+    rep.add_argument("--metrics-version", type=int, default=None,
+                     choices=metrics_mod.SUPPORTED_VERSIONS,
+                     help="restate the run under these definitions (see METRICS.md); "
+                          "default: the ones it was published with")
     rep.add_argument("--write", action="store_true")
     rep.set_defaults(func=cmd_report)
     return p

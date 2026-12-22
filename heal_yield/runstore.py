@@ -15,7 +15,7 @@ fixed here rather than described in prose because `verify` walks it.
         model/<module>/round-<n>/{usage.json,generator.txt,...}
         pytest/<module>/collect-round-<n>.{txt,jsonl}
         pytest/<module>/round-<n>.{txt,jsonl}
-        pytest/gate/exec-<1..5>.{txt,jsonl}
+        pytest/gate/exec-<1..5>-<test file>.{txt,jsonl}
         coverage/{baseline,final}.{xml,json}
 
 Two rules make the directory auditable rather than merely present:
@@ -69,8 +69,12 @@ class RunStore(object):
     def pytest_prefix(self, module: str, name: str) -> str:
         return self.raw("pytest", _slug(module), name)
 
-    def gate_prefix(self, execution: int) -> str:
-        return self.raw("pytest", "gate", "exec-%d" % execution)
+    def gate_prefix(self, execution: int, test_file: Optional[str] = None) -> str:
+        """One flake-gate process. Runs r1-r6 used one per execution, for all files."""
+        name = "exec-%d" % execution
+        if test_file is not None:
+            name += "-" + os.path.basename(test_file)
+        return self.raw("pytest", "gate", name)
 
     def coverage_path(self, which: str, ext: str) -> str:
         return self.raw("coverage", "%s.%s" % (which, ext))

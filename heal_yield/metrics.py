@@ -20,6 +20,13 @@ from .cost import CostLedger, derived
 #: entirely rather than printed with a caveat (METRICS.md metric 5).
 HEAL_YIELD_MIN_DENOMINATOR = 10
 
+#: Version 1 (runs r1-r6): the heal-yield denominator is every candidate whose
+#: final disposition is not a round-0 `passed`. Version 2: it is every candidate
+#: that did not pass its round-0 execution. A run is always recomputed under the
+#: version it was published with, so an old run still verifies.
+SUPPORTED_VERSIONS = [1, 2]
+CURRENT_VERSION = 2
+
 DEFERRED = {
     "mutation_score": "deferred to increment 2; see METRICS.md metric 7",
 }
@@ -31,8 +38,23 @@ def _pct(numerator: int, denominator: int) -> Optional[float]:
     return 100.0 * numerator / denominator
 
 
-def compute(run: Dict) -> Dict:
-    """Compute every published number from a `run.json` payload."""
+def passed_round_0(candidate: Dict) -> bool:
+    """Did the candidate pass its single round-0 execution?"""
+    return any(
+        r.get("phase") == "run" and r.get("round") == 0 and r.get("outcome") == "passed"
+        for r in candidate.get("rounds", [])
+    )
+
+
+def compute(run: Dict, version: Optional[int] = None) -> Dict:
+    """Compute every published number from a `run.json` payload.
+
+    `version` overrides the definitions the run was published under; it exists
+    to restate an old run under the current ones, not to re-publish it.
+    """
+    version = version or run.get("metrics_version", 1)
+    if version not in SUPPORTED_VERSIONS:
+        raise ValueError("unknown metrics_version %r" % version)
     candidates: List[Dict] = run["candidates"]
     n = len(candidates)
 
@@ -55,8 +77,13 @@ def compute(run: Dict) -> Dict:
         key = str(c.get("healed_at_round"))
         per_round[key] = per_round.get(key, 0) + 1
 
-    heal_denominator = n - len(passes_0)
-    heal_numerator = len(passes_k) - len(passes_0)
+    if version == 1:
+        heal_denominator = n - len(passes_0)
+        heal_numerator = len(passes_k) - len(passes_0)
+    else:
+        failed_0 = [c for c in candidates if not passed_round_0(c)]
+        heal_denominator = len(failed_0)
+        heal_numerator = sum(1 for c in failed_0 if c["disposition"] == "passed")
     heal_yield = None
     heal_suppressed_reason = None
     if heal_denominator < HEAL_YIELD_MIN_DENOMINATOR:
@@ -74,8 +101,13 @@ def compute(run: Dict) -> Dict:
     cost_derived = derived(ledger, surviving_tests=len(passes_k), net_new_lines=net_new_lines)
 
     never_healed = {d: ledger_counts.get(d, 0) for d in disp.NEVER_HEALED}
+    rejected = [c for c in candidates if c["disposition"] == "weakened-rejected"]
+    if version > 1:
+        # A file rejected at round 0 never entered a repair round.
+        never_healed["weakened-rejected"] -= sum(
+            1 for c in rejected if any(r.get("phase") == "generate" for r in c["rounds"]))
 
-    return {
+    result = {
         "n": n,
         "metric_1_generated_candidates": n,
         "metric_2_first_pass_build_rate": {
@@ -143,6 +175,14 @@ def compute(run: Dict) -> Dict:
             run.get("status", "complete") == "complete" and not run.get("fixture")
         ),
     }
+    if version > 1:
+        by_reason: Dict[str, int] = {}
+        for c in rejected:
+            reason = str(c.get("guard_reason"))
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+        result["metrics_version"] = version
+        result["metric_10_assertion_weakening_guard"]["by_reason"] = by_reason
+    return result
 
 
 def _delta(coverage: Dict, key: str) -> Optional[float]:

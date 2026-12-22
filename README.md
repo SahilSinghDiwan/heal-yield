@@ -26,7 +26,7 @@ single run's heal yield on this setup is not the tool's heal yield. One run fail
 error and was replaced; it is kept and disclosed. Cost was *unmetered* (the endpoint reports no
 price), which is not zero. `packaging` and `textdistance` have not been run. The artifacts, with
 the caveats in full, are in [`heal-yield-runs`](https://github.com/SahilSinghDiwan/heal-yield-runs)
-at `b5e78d0`. **Two harness defects affected these numbers**; see
+at `b5e78d0`. **Four harness defects affected these numbers**; see
 [Known defects in runs r1–r6](#known-defects-in-runs-r1r6) before quoting any of them.
 
 Two limits are **declared-as-unset** for the same reason:
@@ -58,18 +58,22 @@ normative, and each definition is enforced by `heal-yield verify`. The one-line 
 | 2 | First-pass build rate | `builds₀ / N` — collect succeeds with the candidate added, **zero repair attempts allowed** |
 | 3 | First-pass green rate | `passes₀ / N` — passed the terminal 5-of-5 flake gate **having required zero repair rounds** |
 | 4 | Post-heal green rate | `passes_k / N` after at most **k = 3** repair rounds, published **per round** |
-| 5 | **Heal yield** | `(passes_k − passes₀) / (N − passes₀)` — of everything that failed first pass, what the loop rescued. **Suppressed entirely below a denominator of 10.** |
+| 5 | **Heal yield** | `rescued / failed₀` — of everything that did not pass at round 0, what the loop rescued. **Suppressed entirely below a denominator of 10.** |
 | 6 | Net coverage delta | line and branch **separately** plus a combined figure; never one blended "coverage" number |
 | 7 | Mutation score | **deferred to increment 2**, declared |
 | 8 | Cost | USD + tokens for the run, `$ / surviving test`, `$ / net-new covered line`, and **per-repair-round attribution** |
 | 9 | Disposition ledger | one terminal disposition per candidate from a **closed enum**; the report asserts `dispositions sum to N` and `verify` re-checks it |
-| 10 | Assertion-weakening guard | candidates rejected for deleting a test, weakening an assertion to a tautology, or adding `skip`/`xfail` — **reported even when zero** |
+| 10 | Assertion-weakening guard | candidates rejected for deleting a test, weakening an assertion to a tautology, adding `skip`/`xfail`, or replacing attributes of the package under test — **reported even when zero** |
 
 A candidate **passes** only by passing **5 of 5 consecutive executions** with no code change.
-The gate is applied once, to the survivor pool, at the end — so a candidate can pass at round
+The gate is applied once, to the survivor pool, at the end, with one process per test file — so a candidate can pass at round
 0, enter the pool, and still fail the terminal gate. It is then **not** a first-pass success.
 
 ## Results
+
+The heal yields in this table are the **published** figures, under version 1 of the
+definition. Under the current definition only r2 and r6 have enough first-pass failures to
+report one; see defect 4 in [Known defects](#known-defects-in-runs-r1r6).
 
 | Repo | N | First-pass green | Post-heal green | Heal yield | Cost | Run SHA |
 |---|---|---|---|---|---|---|
@@ -108,7 +112,7 @@ reproduce the recomputation offline. With the corrected outcome reader (defect 2
 
 ## Known defects in runs r1–r6
 
-Two defects in the harness that produced r1–r6 changed the published numbers. Both are fixed
+Four defects in the harness that produced r1–r6 changed the published numbers. All are fixed
 in the code; the published runs are append-only and stay as written. Corrected repetitions
 are pending, and no number in the table above should be quoted without this section.
 
@@ -125,6 +129,24 @@ are pending, and no number in the table above should be quoted without this sect
    suffix, which a parametrized id (`test_x[case]`) never matches. One published candidate
    is affected: r3 `test_cachetools_func.py::test_basic_caching_decorator`, which passed all
    five cases at round 0 and was recorded `failed`.
+3. **A repair could replace the code under test.** The r3 round-3 repair of
+   `test_cachetools__cached.py` runs `cached._wrapper = _patched_wrapper` at import time.
+   Eight tests in that file are published as `passed` (seven first-pass, one healed) although
+   they ran against the model's replacement. The flake gate ran every file in one process, so
+   the patch also reached `test_cachetools_func.py`, whose six gate candidates failed all five
+   executions and are published as `still-flaky`. Repairs in r1 (`cachetools.func`, round 1),
+   r2 (`cachetools._cached`, round 2) and r4 (`cachetools._cached`, round 1) did the same, but
+   a later round replaced those files before the gate. No first-round file in any run does it
+   (0 of 24). Such files are now rejected, in every round, and the gate runs one process per
+   file. [METRICS.md](METRICS.md), *Target patches*, says what the check cannot catch.
+4. **Heal yield counted some first-pass passes as failures.** The denominator was everything
+   that did not end as a round-0 `passed`, so a test that passed at round 0 and was then
+   dropped, broken by a repair, or found to add no coverage counted as a first-pass failure,
+   and one restored by a later round counted as healed. Restated from the stored round-0
+   outcomes: r1 1 of 4, r2 5 of 12 (41.7%), r3 0 of 4, r4 5 of 8, r6 6 of 11 (54.5%). r1, r3
+   and r4 fall below the minimum denominator of 10, so they have no heal yield. (r3 is 0 of 5
+   from `run.json`, before correcting for defect 2.) This restates the arithmetic only: it
+   does not undo defects 1 and 3, which changed what the loop did.
 
 Since fixed in the same pass, with no effect on a published outcome found: a `pytest.skip()`
 inside a test body was read as a pass (no published run contains a skipped report), and
@@ -229,6 +251,9 @@ candidate's own rounds — `passed` requires a five-pass gate record), **arithme
 the metrics block), **coverage** (re-read the stored coverage XML), and
 **headline-eligibility**.
 
+A run is recomputed under the metric definitions it was published with. To restate an older
+run under the current ones: `heal-yield report --run runs/<dir> --metrics-version 2`.
+
 `verify` never imports the target package, never starts pytest and never contacts a model. If
 it ever needed to, the tool's central claim would be false.
 
@@ -238,8 +263,9 @@ it ever needed to, the tool's central claim would be false.
 python -m pytest -q
 ```
 
-98 tests, entirely offline, against the fixture generator — including an end-to-end run
-through the loop, the ledger invariant, the assertion-weakening guard, and the refusal to
+174 tests, entirely offline, against the fixture generator — including an end-to-end run
+through the loop, the ledger invariant, the assertion-weakening guard, the published r3 file
+that patched its own target, and the refusal to
 invent either unset limit. The paid generator is exercised with its one network call
 replaced; no test makes a request.
 

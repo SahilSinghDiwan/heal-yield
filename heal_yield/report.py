@@ -163,7 +163,13 @@ def render(run: Dict, metrics: Dict, runs_sha: Optional[str] = None) -> str:
     m10 = metrics["metric_10_assertion_weakening_guard"]
     a("## 10. Assertion-weakening guard")
     a("")
-    a("Rejected repairs: **%d** (%s)" % (m10["rejected"], m10["note"]))
+    if "by_reason" in m10:
+        a("Rejected candidates: **%d** (%s)" % (m10["rejected"], m10["note"]))
+        a("")
+        for reason in sorted(m10["by_reason"]):
+            a("- %s: %d" % (reason, m10["by_reason"][reason]))
+    else:
+        a("Rejected repairs: **%d** (%s)" % (m10["rejected"], m10["note"]))
     a("")
 
     a("## Provenance")
@@ -173,6 +179,9 @@ def render(run: Dict, metrics: Dict, runs_sha: Optional[str] = None) -> str:
     a("- Per-candidate time limit: %ss" % cfg["per_candidate_timeout_s"])
     a("- Flake gate: %d of %d consecutive executions, applied once to the survivor pool"
       % (cfg["flake_gate_executions"], cfg["flake_gate_executions"]))
+    if cfg.get("flake_gate_isolation") == "per-file":
+        a("- Flake gate isolation: one process per test file")
+    a("- Metric definitions: version %d" % metrics.get("metrics_version", 1))
     a("- Manifest version: %s" % run["manifest_version"])
     a("- Headline-eligible: %s" % ("yes" if metrics["headline_eligible"] else "NO"))
     a("")

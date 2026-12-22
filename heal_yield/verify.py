@@ -115,7 +115,8 @@ def _check_evidence(store: RunStore, run: Dict) -> Check:
     problems: List[str] = []
     checked = 0
     gate_n = run["config"].get("flake_gate_executions", 5)
-    gate_executions = None  # read once, and only if some candidate reached the gate
+    per_file = run["config"].get("flake_gate_isolation") == "per-file"
+    gate_by_file: Dict[Optional[str], List] = {}  # read once per gate process set
     for c in run["candidates"]:
         if c["disposition"] == "no-output":
             continue
@@ -125,10 +126,11 @@ def _check_evidence(store: RunStore, run: Dict) -> Check:
             # `passed` rests on this record more than on any other, so it is
             # re-derived from the gate's own raw output like every other
             # execution -- not taken from run.json on its word.
-            if gate_executions is None:
-                gate_executions = _read_gate(store, gate_n, problems)
-                checked += len(gate_executions)
-            derived_gate = [_outcome_from(outcomes, c) for outcomes in gate_executions]
+            gate_file = c["file"] if per_file else None
+            if gate_file not in gate_by_file:
+                gate_by_file[gate_file] = _read_gate(store, gate_n, problems, gate_file)
+                checked += len(gate_by_file[gate_file])
+            derived_gate = [_outcome_from(outcomes, c) for outcomes in gate_by_file[gate_file]]
             if derived_gate != r.get("outcomes"):
                 problems.append(
                     "%s flake gate: recorded %r, artifacts say %r"
@@ -166,13 +168,19 @@ def _check_evidence(store: RunStore, run: Dict) -> Check:
     return Check("evidence", not problems, "%d executions re-read from disk" % checked, problems)
 
 
-def _read_gate(store: RunStore, gate_n: int, problems: List[str]) -> List[Dict[str, str]]:
-    """Re-read the terminal flake gate's executions from disk, in order."""
+def _read_gate(
+    store: RunStore, gate_n: int, problems: List[str], test_file: Optional[str]
+) -> List[Dict[str, str]]:
+    """Re-read the terminal flake gate's executions from disk, in order.
+
+    `test_file` is None for runs whose gate put every file in one process.
+    """
     executions: List[Dict[str, str]] = []
     for i in range(1, gate_n + 1):
-        prefix = store.gate_prefix(i)
+        prefix = store.gate_prefix(i, test_file)
         if not os.path.exists(prefix + ".txt"):
-            problems.append("flake gate execution %d of %d has no artifact" % (i, gate_n))
+            problems.append("flake gate execution %d of %d has no artifact%s"
+                            % (i, gate_n, " for " + test_file if test_file else ""))
             continue
         _returncode, _timed_out, outcomes = read_execution(prefix)
         executions.append(outcomes)
@@ -196,7 +204,6 @@ def _check_disposition_evidence(run: Dict) -> Check:
         rounds = c.get("rounds", [])
         runs = [r for r in rounds if r.get("phase") == "run"]
         gates = [r for r in rounds if r.get("phase") == "flake-gate"]
-        repairs = [r for r in rounds if r.get("phase") == "repair"]
         collects = [r for r in rounds if r.get("phase") == "collect"]
         covers = [r for r in rounds if r.get("phase") == "coverage"]
 
@@ -225,7 +232,7 @@ def _check_disposition_evidence(run: Dict) -> Check:
                     % c["id"]
                 )
         elif d == "weakened-rejected":
-            if not any((r.get("guard") or {}).get("rejected") for r in repairs):
+            if not any((r.get("guard") or {}).get("rejected") for r in rounds):
                 problems.append("%s is `weakened-rejected` with no guard rejection" % c["id"])
         elif d == "timeout":
             if not any(r.get("outcome") == "timeout" for r in runs):
